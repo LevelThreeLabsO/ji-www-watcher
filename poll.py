@@ -27,6 +27,7 @@ State (watcher_state.json, committed back to the repo after each run):
 Legacy state files (a bare JSON array of ids) are migrated automatically.
 """
 
+import difflib
 import hashlib
 import json
 import os
@@ -224,6 +225,48 @@ def bullet_id(text):
     return hashlib.md5(normalized.encode()).hexdigest()
 
 
+def text_hash(text):
+    """Hash of the bullet's FULL normalized text (bullet_id only covers the first
+    80 chars, so it can't see edits further in)."""
+    return hashlib.md5(" ".join(text.split()).encode()).hexdigest()
+
+
+# --- Edit detection ---
+# A bullet whose text changes after it was posted gets an "Updated" message, so
+# fixes made after an item goes live reach the channel (and the WhatsApp agent
+# that mirrors it). Edits past char 80 keep the same bullet_id and are caught by
+# comparing full-text hashes. Edits inside the first 80 chars change the id; a
+# "new" bullet that closely matches one that vanished in the same run is treated
+# as an edit of it rather than reposted as new.
+EDIT_MATCH_RATIO = 0.6     # similarity needed to call a new-id bullet an edit
+MAX_EDITS_PER_RUN = 5      # more than this at once = page/template change; stay quiet
+
+
+def similarity(a, b):
+    return difflib.SequenceMatcher(None, a.split(), b.split()).ratio()
+
+
+def describe_change(old, new, max_hunks=3):
+    """Short Slack line listing what changed: ~old words~ → new words."""
+    a, b = old.split(), new.split()
+    parts = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes():
+        if op == "equal":
+            continue
+        was = slack_escape(" ".join(a[i1:i2]))
+        now_ = slack_escape(" ".join(b[j1:j2]))
+        if op == "replace":
+            parts.append(f"~{was}~ → {now_}")
+        elif op == "delete":
+            parts.append(f"removed ~{was}~")
+        else:
+            parts.append(f"added \u201c{now_}\u201d")
+    if not parts:
+        return ""
+    more = f" (+{len(parts) - max_hunks} more)" if len(parts) > max_hunks else ""
+    return "; ".join(parts[:max_hunks]) + more
+
+
 def _parse_state(text):
     """Return {'seen': set, 'last_new': float|None, 'nudges': int}. Migrates the
     legacy format (a bare JSON array of ids)."""
@@ -241,6 +284,7 @@ def _parse_state(text):
         "alerted_at": data.get("alerted_at"),
         "page_updated": data.get("page_updated"),
         "last_nudge_at": data.get("last_nudge_at"),
+        "items": data.get("items"),
     }
 
 
@@ -262,6 +306,9 @@ def save_state(state):
         "alerted_at": state.get("alerted_at"),
         "page_updated": state.get("page_updated"),
         "last_nudge_at": state.get("last_nudge_at"),
+        # Full text of the bullets currently on the page, keyed by bullet_id:
+        # {"h": text_hash, "t": plain text}. Only on-page bullets are kept.
+        "items": state.get("items"),
     }))
 
 
@@ -473,7 +520,9 @@ def main():
     if not STATE_FILE.exists():
         # First ever run — baseline silently, start the nudge clock now.
         state = {"seen": current_ids, "last_new": now, "nudges": 0,
-                 "page_updated": page_updated_ts}
+                 "page_updated": page_updated_ts,
+                 "items": {bullet_id(p): {"h": text_hash(p), "t": p}
+                           for p, _ in bullets}}
         save_state(state)
         post_to_slack(
             WEBHOOK_URL,
@@ -486,14 +535,43 @@ def main():
 
     prev = latest_state()
     seen = set(prev["seen"])
-    new_bullets = [(bid, formatted) for plain, formatted in bullets
-                   if (bid := bullet_id(plain)) not in seen]
+    prev_items = prev.get("items")  # None until the first run with edit detection
+    current = {}
+    for plain, formatted in bullets:
+        current.setdefault(bullet_id(plain), (plain, formatted))
+
+    new_bullets = [(bid, plain, formatted) for bid, (plain, formatted) in current.items()
+                   if bid not in seen]
+
+    edits = []  # (plain_new, formatted_new, plain_old)
+    if prev_items is not None:
+        # Same id, different full text: edited past the first 80 chars.
+        for bid, (plain, formatted) in current.items():
+            old = prev_items.get(bid)
+            if old and old.get("h") != text_hash(plain):
+                edits.append((plain, formatted, old.get("t", "")))
+        # New id that closely matches a bullet that just left the page: edited
+        # inside the first 80 chars. Post it as an update, not as new.
+        gone = {bid: v for bid, v in prev_items.items() if bid not in current}
+        still_new = []
+        for bid, plain, formatted in new_bullets:
+            best, best_r = None, 0.0
+            for gid, g in gone.items():
+                r = similarity(g.get("t", ""), plain)
+                if r > best_r:
+                    best, best_r = gid, r
+            if best and best_r >= EDIT_MATCH_RATIO:
+                edits.append((plain, formatted, gone.pop(best).get("t", "")))
+                seen.add(bid)
+            else:
+                still_new.append((bid, plain, formatted))
+        new_bullets = still_new
 
     # Post any newly-seen bullets to Slack (hash-based surfacing of new items).
     # This no longer touches the nudge clock — the nudge is driven purely by the
     # page's own 'Last updated' time below, so a mid-bullet edit can't reset it.
     posted = 0
-    for bid, formatted in new_bullets:
+    for bid, plain, formatted in new_bullets:
         post_to_slack(
             WEBHOOK_URL,
             f":newspaper: *New on <{PAGE_URL}|What We're Watching>:*\n{formatted}",
@@ -503,6 +581,24 @@ def main():
     if posted:
         print(f"Posted {posted} new bullet(s) to Slack.")
 
+    if len(edits) > MAX_EDITS_PER_RUN:
+        print(f"{len(edits)} bullets changed at once — looks like a page/template "
+              f"change, not editorial fixes. Recording silently.")
+    else:
+        for plain, formatted, old_plain in edits:
+            change = describe_change(old_plain, plain)
+            post_to_slack(
+                WEBHOOK_URL,
+                f":pencil2: *Updated on <{PAGE_URL}|What We're Watching>:*\n{formatted}"
+                + (f"\n_Changed:_ {change}" if change else ""),
+            )
+            posted += 1
+        if edits:
+            print(f"Posted {len(edits)} updated bullet(s) to Slack.")
+
+    items = {bid: {"h": text_hash(plain), "t": plain}
+             for bid, (plain, _) in current.items()}
+
     # Live Briefing nudge — measured against the page's own last-updated time.
     state = {
         "seen": seen,
@@ -510,11 +606,13 @@ def main():
         "nudges": prev.get("nudges", 0),
         "alerted_at": prev.get("alerted_at"),
         "page_updated": prev.get("page_updated"),
+        "last_nudge_at": prev.get("last_nudge_at"),
+        "items": items,
     }
     before = (state["nudges"], state.get("page_updated"))
     state = maybe_nudge(state, now, page_updated_ts)
     after = (state["nudges"], state.get("page_updated"))
-    if posted or after != before:
+    if posted or after != before or items != prev_items:
         save_state(state)
         record(state)
     else:
