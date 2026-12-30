@@ -220,6 +220,30 @@ def fetch_bullets():
     return _parse_bullets(html), html
 
 
+SETTLE_SECONDS = 20        # gap between re-reads when the page has changed
+SETTLE_TRIES = 4           # give up (and wait for the next run) after this many
+
+
+def settled_fetch(bullets, html, prev_items):
+    """If the page differs from the last run, re-read it until two reads in a
+    row match, so we never report a page caught halfway through a save. Returns
+    (bullets, html), or None if it is still changing."""
+    def snap(bs):
+        return [text_hash(formatted) for _, formatted in bs]
+    if prev_items is not None and \
+            {bullet_id(p): text_hash(p) for p, _ in bullets} == \
+            {k: v.get("h") for k, v in prev_items.items()}:
+        return bullets, html
+    for _ in range(SETTLE_TRIES):
+        time.sleep(SETTLE_SECONDS)
+        again, html2 = fetch_bullets()
+        if snap(again) == snap(bullets):
+            return again, html2
+        print("Page changed between reads (save in progress?) - re-reading.")
+        bullets, html = again, html2
+    return None
+
+
 def bullet_id(text):
     normalized = " ".join(text.lower().split())[:80]
     return hashlib.md5(normalized.encode()).hexdigest()
@@ -507,6 +531,16 @@ def main():
         prev = latest_state()
         alert_auth_failure(prev, now)
         sys.exit(1)
+
+    if STATE_FILE.exists():
+        settled = settled_fetch(bullets, html, latest_state().get("items"))
+        if settled is None:
+            print("Page still changing - leaving it for the next run.")
+            return
+        bullets, html = settled
+        if looks_like_auth_wall(html, bullets):
+            print("Auth wall on re-read - leaving it for the next run.")
+            return
 
     page_updated_ts = parse_page_updated(html)
     if page_updated_ts:
